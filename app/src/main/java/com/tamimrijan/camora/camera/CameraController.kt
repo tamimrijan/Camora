@@ -64,6 +64,7 @@ class CameraController(private val context: Context, val previewProcessor: Natur
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var imageAnalysis: ImageAnalysis? = null
     private var analyzer: LiveAnalyzer? = null
     private var zoomLive: androidx.lifecycle.LiveData<androidx.camera.core.ZoomState>? = null
     private var lens: LensInfo? = null
@@ -207,6 +208,7 @@ class CameraController(private val context: Context, val previewProcessor: Natur
 
         analyzer?.close()
         analyzer = null
+        imageAnalysis = null
         if (a.analysis && (req.faceMetering || req.faceTracking || req.portraitPreview)) {
             val ia = ImageAnalysis.Builder()
                 .setResolutionSelector(
@@ -215,7 +217,10 @@ class CameraController(private val context: Context, val previewProcessor: Natur
                         .build(),
                 )
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                // Report the phone's real orientation, so ML Kit gets faces upright in landscape too.
+                .setTargetRotation(targetRotation)
                 .build()
+            imageAnalysis = ia
             val an = LiveAnalyzer(
                 faces = req.faceMetering || req.faceTracking,
                 landmarks = req.landmarks,
@@ -250,6 +255,9 @@ class CameraController(private val context: Context, val previewProcessor: Natur
     fun setTargetRotation(rotation: Int) {
         targetRotation = rotation
         imageCapture?.targetRotation = rotation
+        // The screen is locked to portrait, so without this the face detector would always get
+        // the picture in portrait orientation and faces would lie on their side in landscape.
+        imageAnalysis?.targetRotation = rotation
     }
 
     fun setZoom(ratio: Float) {

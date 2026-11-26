@@ -50,6 +50,22 @@ class LiveAnalyzer(
             .build(),
     ) else null
 
+    /**
+     * Stronger second opinion: ML Kit's accurate model. It takes over when the fast model has
+     * not seen a face for a second (low light, backlight, a turned or small face) and checks
+     * a frame every 0.3 s while a face is around, slowing to 1 s when nobody is there.
+     */
+    private val accurateDetector = if (faces) FaceDetection.getClient(
+        FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setLandmarkMode(if (landmarks) FaceDetectorOptions.LANDMARK_MODE_ALL else FaceDetectorOptions.LANDMARK_MODE_NONE)
+            .setMinFaceSize(0.05f)
+            .build(),
+    ) else null
+    @Volatile private var useAccurate = false
+    private var lastSeen = SystemClock.elapsedRealtime()
+    private var accurateSince = 0L
+
     private val segmenter = if (segmentation && processor != null) Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
@@ -73,10 +89,27 @@ class LiveAnalyzer(
         val input = InputImage.fromMediaImage(media, rot)
         val tasks = ArrayList<Task<*>>(2)
         val now = SystemClock.elapsedRealtime()
-        if (faceDetector != null && now - lastFace > interval) {
+        val detector = if (useAccurate) accurateDetector else faceDetector
+        val gap = when {
+            !useAccurate -> interval
+            now - lastSeen > 3000 -> 1000L
+            else -> 300L
+        }
+        if (detector != null && now - lastFace > gap) {
             lastFace = now
             val ts = image.imageInfo.timestamp
-            tasks += faceDetector.process(input).addOnSuccessListener(callbacks) { list ->
+            tasks += detector.process(input).addOnSuccessListener(callbacks) { list ->
+                val t = SystemClock.elapsedRealtime()
+                if (list.isNotEmpty()) lastSeen = t
+                if (!useAccurate && list.isEmpty() && t - lastSeen > 1000) {
+                    useAccurate = true // the fast model keeps missing: let the accurate one look
+                    accurateSince = t
+                } else if (useAccurate && t - accurateSince > 4000) {
+                    useAccurate = false // try the fast model again; it switches back if it misses
+                }
+                // A single missed frame does not remove the face (no flicker); only a face gone
+                // for more than 1.2 s is cleared.
+                if (list.isEmpty() && t - lastSeen < 1200) return@addOnSuccessListener
                 val centers = list.map { f ->
                     val b = f.boundingBox
                     val c = uprightToBuffer(b.exactCenterX(), b.exactCenterY(), rot, bw, bh)
@@ -123,6 +156,7 @@ class LiveAnalyzer(
     fun close() {
         closed = true
         faceDetector?.close()
+        accurateDetector?.close()
         segmenter?.close()
     }
 

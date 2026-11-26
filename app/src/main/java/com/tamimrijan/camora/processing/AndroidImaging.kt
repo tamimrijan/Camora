@@ -13,6 +13,7 @@ import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.tamimrijan.camora.engine.FaceGeometry
 import com.tamimrijan.camora.engine.FaceInfo
 import com.tamimrijan.camora.engine.FloatPlane
 import com.tamimrijan.camora.engine.PixelBuffer
@@ -113,7 +114,7 @@ object AndroidImaging {
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-                .setMinFaceSize(0.06f)
+                .setMinFaceSize(0.05f)
                 .build(),
         )
     }
@@ -122,18 +123,49 @@ object AndroidImaging {
         Segmentation.getClient(SelfieSegmenterOptions.Builder().setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build())
     }
 
-    /** Faces in [bitmap] coordinates, scaled by [scale]. */
+    /**
+     * Faces in [bitmap] coordinates, scaled by [scale]. Tries hard before giving up:
+     *  1. the picture as it is (accurate model)
+     *  2. a brightened copy, for dark scenes and backlit faces
+     *  3. copies turned a quarter turn each way, for people lying down or a sideways phone
+     */
     suspend fun detectFaces(bitmap: Bitmap, scale: Float): List<FaceInfo> {
-        val faces = runCatching { faceDetector.process(InputImage.fromBitmap(bitmap, 0)).awaitResult() }.getOrElse { return emptyList() }
-        return faces.map { f ->
-            val b = f.boundingBox
-            fun lm(type: Int) = f.getLandmark(type)?.position?.let { Pt(it.x * scale, it.y * scale) }
-            FaceInfo(
-                b.left * scale, b.top * scale, b.right * scale, b.bottom * scale,
-                lm(FaceLandmark.LEFT_EYE), lm(FaceLandmark.RIGHT_EYE),
-                lm(FaceLandmark.MOUTH_LEFT), lm(FaceLandmark.MOUTH_RIGHT), lm(FaceLandmark.MOUTH_BOTTOM), lm(FaceLandmark.NOSE_BASE),
-            )
+        val w = bitmap.width
+        val h = bitmap.height
+        suspend fun run(b: Bitmap, rot: Int): List<FaceInfo> {
+            val faces = runCatching { faceDetector.process(InputImage.fromBitmap(b, 0)).awaitResult() }.getOrElse { return emptyList() }
+            return faces.map { f ->
+                val bb = f.boundingBox
+                fun lm(type: Int) = f.getLandmark(type)?.position?.let { Pt(it.x, it.y) }
+                val raw = FaceInfo(
+                    bb.left.toFloat(), bb.top.toFloat(), bb.right.toFloat(), bb.bottom.toFloat(),
+                    lm(FaceLandmark.LEFT_EYE), lm(FaceLandmark.RIGHT_EYE),
+                    lm(FaceLandmark.MOUTH_LEFT), lm(FaceLandmark.MOUTH_RIGHT), lm(FaceLandmark.MOUTH_BOTTOM), lm(FaceLandmark.NOSE_BASE),
+                )
+                FaceGeometry.scaled(FaceGeometry.unrotate(raw, rot, w, h), scale)
+            }
         }
+        run(bitmap, 0).let { if (it.isNotEmpty()) return it }
+
+        val px = IntArray(w * h)
+        bitmap.getPixels(px, 0, w, 0, 0, w, h)
+        FaceGeometry.boostForDetection(px)
+        val bright = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        try {
+            run(bright, 0).let { if (it.isNotEmpty()) return it }
+            for (rot in intArrayOf(90, 270)) {
+                val m = android.graphics.Matrix().apply { postRotate(rot.toFloat()) }
+                val turned = Bitmap.createBitmap(bright, 0, 0, w, h, m, true)
+                try {
+                    run(turned, rot).let { if (it.isNotEmpty()) return it }
+                } finally {
+                    turned.recycle()
+                }
+            }
+        } finally {
+            bright.recycle()
+        }
+        return emptyList()
     }
 
     /** Person mask (0..1) at the bitmap's resolution, or null if nobody was found. */
